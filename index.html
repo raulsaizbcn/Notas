@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src 'self'; connect-src 'self'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Notas">
+<title>Notas</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1f4;--card:#fff;--tx:#17212b;--mut:#5d6b78;--ac:#1f5f8b}
+@media(prefers-color-scheme:dark){:root{--bg:#10161c;--card:#1b242d;--tx:#e8eef3;--mut:#9aa8b5;--ac:#7cc0ee}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:17px -apple-system,sans-serif;padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px)}
+h1{margin:0 0 16px}
+input,textarea,button{font:inherit;border:0;border-radius:10px;padding:12px}
+input,textarea{width:100%;background:var(--card);color:var(--tx);margin-bottom:10px}
+textarea{height:60vh}
+button{background:var(--ac);color:var(--bg);margin:0 6px 10px 0}
+.nota{display:block;width:100%;text-align:left;background:var(--card);color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+p{color:var(--mut)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="lock">
+<h1>Notas</h1>
+<p id="info"></p>
+<input id="p1" type="password" placeholder="Contraseña">
+<input id="p2" type="password" placeholder="Repite la contraseña">
+<button id="go">Entrar</button>
+<p>Restaurar una copia de seguridad:</p>
+<input id="file" type="file">
+</section>
+<section id="list" hidden>
+<h1>Notas</h1>
+<button id="new">Nueva nota</button><button id="exp">Guardar copia</button><button id="out">Bloquear</button>
+<div id="items"></div>
+</section>
+<section id="edit" hidden>
+<button id="back">Volver</button><button id="del">Borrar nota</button>
+<textarea id="text" placeholder="Escribe aquí. La primera línea es el título."></textarea>
+</section>
+<script>
+const $=id=>document.getElementById(id), KEY='notas-cifradas';
+let key=null,salt=null,notes=[],cur=null,queue=Promise.resolve();
+const b64=u=>{let s='';u=new Uint8Array(u);for(const b of u)s+=String.fromCharCode(b);return btoa(s)};
+const un=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const stored=()=>localStorage.getItem(KEY);
+async function derive(pw,s){
+  const base=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt:s,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+function save(){
+  const k=key,s=salt,plain=new TextEncoder().encode(JSON.stringify(notes));
+  queue=queue.then(async()=>{
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},k,plain);
+    localStorage.setItem(KEY,JSON.stringify({salt:b64(s),iv:b64(iv),data:b64(data)}));
+  }).catch(()=>alert('No se ha podido guardar.'));
+  return queue;
+}
+function show(id){for(const s of ['lock','list','edit'])$(s).hidden=s!==id}
+function lockScreen(){
+  key=null;notes=[];cur=null;$('text').value='';$('items').textContent='';$('p1').value=$('p2').value='';
+  const first=!stored();
+  $('p2').hidden=!first;
+  $('info').textContent=first?'Crea una contraseña larga (mínimo 10 caracteres). Si la olvidas, no se puede recuperar.':'Introduce tu contraseña.';
+  show('lock');
+}
+function render(){
+  $('items').textContent='';
+  for(const n of notes){
+    const b=document.createElement('button');b.className='nota';
+    b.textContent=n.t.split('\n')[0]||'Sin título';
+    b.onclick=()=>open(n);$('items').append(b);
+  }
+  show('list');
+}
+function open(n){cur=n;$('text').value=n.t;show('edit')}
+$('go').onclick=async()=>{
+  const pw=$('p1').value,raw=stored();
+  if(!raw&&(pw.length<10||pw!==$('p2').value))return alert('Mínimo 10 caracteres y las dos deben coincidir.');
+  $('go').disabled=true;
+  try{
+    await queue;
+    if(raw){
+      const o=JSON.parse(stored());salt=un(o.salt);
+      const k=await derive(pw,salt);
+      notes=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:un(o.iv)},k,un(o.data))));
+      key=k;
+    }else{
+      salt=crypto.getRandomValues(new Uint8Array(16));key=await derive(pw,salt);notes=[];await save();
+      navigator.storage?.persist?.();
+    }
+    $('p1').value=$('p2').value='';render();
+  }catch(e){alert('Contraseña incorrecta o datos dañados.')}
+  $('go').disabled=false;
+};
+$('new').onclick=()=>{const n={t:''};notes.unshift(n);open(n)};
+$('text').oninput=()=>{if(cur){cur.t=$('text').value;save()}};
+$('back').onclick=()=>{notes=notes.filter(n=>n.t.trim());cur=null;save();render()};
+$('del').onclick=()=>{if(confirm('¿Borrar esta nota?')){notes=notes.filter(n=>n!==cur);cur=null;save();render()}};
+$('out').onclick=lockScreen;
+$('exp').onclick=async()=>{
+  await queue;
+  const f=new File([stored()],'notas-copia.json',{type:'application/json'});
+  if(navigator.canShare?.({files:[f]}))return navigator.share({files:[f]}).catch(()=>{});
+  const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click();
+};
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    const txt=await f.text(),o=JSON.parse(txt);
+    if(!o.salt||!o.iv||!o.data)throw 0;
+    if(!stored()||confirm('Esto sustituye TODAS las notas actuales. ¿Continuar?')){
+      localStorage.setItem(KEY,txt);lockScreen();
+    }
+  }catch{alert('Ese archivo no es una copia válida.')}
+  e.target.value='';
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&key)lockScreen()});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+lockScreen();
+</script>
+</body>
+</html>
